@@ -3606,24 +3606,142 @@ DOMINANCE_ANALYSIS_TIMEFRAMES = {
 DOMINANCE_ANALYSIS_ASSETS = {"usdt": "usdt", "btc": "btc", "eth": "eth"}
 
 
-def _dominance_candles(asset, timeframe):
-    column = DOMINANCE_ANALYSIS_ASSETS.get(str(asset or "").lower())
-    interval = DOMINANCE_ANALYSIS_TIMEFRAMES.get(str(timeframe or ""))
-    if not column or not interval:
-        raise HTTPException(400, "شاخص یا تایم‌فریم دامیننس نامعتبر است")
-    cutoff = time.time() - 90 * 86400
+# CoinMarketCap historical dominance backfill. Uses only published global metrics
+# and Tether historical market-cap observations; it never substitutes token prices.
+DOMINANCE_CMC_CACHE = {}
+DOMINANCE_CMC_CACHE_LOCK = threading.Lock()
+DOMINANCE_CMC_CACHE_TTL = 300
+DOMINANCE_CMC_INTERVALS = {"5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "daily"}
+
+
+def _cmc_timestamp(value):
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _fetch_cmc_dominance_history(timeframe):
+    """Return real historical dominance observations from CMC's published snapshots."""
+    if not COINMARKETCAP_API_KEY:
+        raise RuntimeError(
+            "برای دریافت تاریخچه واقعی دامیننس، کلید CoinMarketCap Pro را در Render با نام "
+            "COINMARKETCAP_API_KEY ثبت کن. بدون کلید، فقط snapshotهای زنده موجودند."
+        )
+    interval = DOMINANCE_CMC_INTERVALS.get(timeframe)
+    if not interval:
+        raise RuntimeError("تایم‌فریم در منبع تاریخی CoinMarketCap پشتیبانی نمی‌شود")
+    now = time.time()
+    with DOMINANCE_CMC_CACHE_LOCK:
+        cached = DOMINANCE_CMC_CACHE.get(timeframe)
+        if cached and now - cached["at"] < DOMINANCE_CMC_CACHE_TTL:
+            return cached["points"]
+
+    # Keep requests inside common CMC plan windows while obtaining >=60 bars.
+    count = 120 if timeframe == "1d" else 180 if timeframe == "4h" else 500
+    headers = {
+        "Accept": "application/json",
+        "X-CMC_PRO_API_KEY": COINMARKETCAP_API_KEY,
+        "User-Agent": "SmartMoneyAI/2.4"
+    }
+    global_params = urllib.parse.urlencode({"count": count, "interval": interval, "convert": "USD"})
+    tether_params = urllib.parse.urlencode({
+        "id": 825, "count": count, "interval": interval,
+        "convert": "USD", "aux": "market_cap,quote_timestamp"
+    })
+    global_data = fetch_json(
+        "https://pro-api.coinmarketcap.com/v1/global-metrics/quotes/historical?" + global_params,
+        headers=headers, timeout=25
+    )
+    tether_data = fetch_json(
+        "https://pro-api.coinmarketcap.com/v3/cryptocurrency/quotes/historical?" + tether_params,
+        headers=headers, timeout=25
+    )
+    global_quotes = ((global_data.get("data") or {}).get("quotes") or [])
+    tether_obj = (tether_data.get("data") or {}).get("825") or {}
+    tether_quotes = tether_obj.get("quotes") or []
+    if not global_quotes or not tether_quotes:
+        raise RuntimeError("CoinMarketCap تاریخچه کامل بازار یا ارزش بازار تتر را برنگرداند")
+
+    tether_points = []
+    for item in tether_quotes:
+        stamp = _cmc_timestamp(item.get("timestamp"))
+        quote = ((item.get("quote") or {}).get("USD") or {})
+        market_cap = _as_float(quote.get("market_cap"))
+        if stamp is not None and market_cap is not None and market_cap > 0:
+            tether_points.append((stamp, market_cap))
+    tether_points.sort(key=lambda item: item[0])
+    if not tether_points:
+        raise RuntimeError("تاریخچه market cap تتر در پاسخ CoinMarketCap موجود نبود")
+
+    interval_seconds = DOMINANCE_ANALYSIS_TIMEFRAMES[timeframe]
+    tolerance = max(90, min(240, interval_seconds * 0.40))
+    points = []
+    for item in global_quotes:
+        stamp = _cmc_timestamp(item.get("timestamp"))
+        quote = ((item.get("quote") or {}).get("USD") or {})
+        total_cap = _as_float(quote.get("total_market_cap"))
+        btc_dom = _as_float(item.get("btc_dominance"))
+        eth_dom = _as_float(item.get("eth_dominance"))
+        if stamp is None or total_cap is None or total_cap <= 0:
+            continue
+        nearest = min(tether_points, key=lambda pair: abs(pair[0] - stamp))
+        if abs(nearest[0] - stamp) > tolerance:
+            continue
+        usdt_dom = nearest[1] / total_cap * 100.0
+        if not (0 < usdt_dom < 100):
+            continue
+        points.append({
+            "sampled_at": stamp,
+            "btc": btc_dom if btc_dom is not None and 0 < btc_dom < 100 else None,
+            "eth": eth_dom if eth_dom is not None and 0 < eth_dom < 100 else None,
+            "usdt": usdt_dom,
+            "total_market_cap": total_cap,
+            "usdt_market_cap": nearest[1],
+            "source": "CoinMarketCap historical global metrics + Tether market cap"
+        })
+    points.sort(key=lambda point: point["sampled_at"])
+    if len(points) < 60:
+        raise RuntimeError(
+            "CoinMarketCap در این پلن/بازه فقط " + str(len(points)) +
+            " نمونه هم‌زمان معتبر برگرداند؛ حداقل ۶۰ نمونه لازم است."
+        )
+
+    # Persist the provider's actual observations so all three indices share one
+    # auditable history. Duplicate timestamps are ignored; no interpolation occurs.
     with db() as con:
-        rows = con.execute(
-            "SELECT sampled_at, " + column + " AS value FROM dominance_history "
-            "WHERE sampled_at >= ? AND " + column + " IS NOT NULL ORDER BY sampled_at",
-            (cutoff,)
-        ).fetchall()
+        for point in points:
+            exists = con.execute(
+                "SELECT 1 FROM dominance_history WHERE sampled_at = ? AND source = ? LIMIT 1",
+                (point["sampled_at"], point["source"])
+            ).fetchone()
+            if exists:
+                continue
+            con.execute(
+                """INSERT INTO dominance_history
+                (sampled_at, source, btc, eth, usdt, total_market_cap, usdt_market_cap, source_updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (point["sampled_at"], point["source"], point["btc"], point["eth"],
+                 point["usdt"], point["total_market_cap"], point["usdt_market_cap"],
+                 datetime.fromtimestamp(point["sampled_at"], tz=timezone.utc).isoformat())
+            )
+        con.execute("DELETE FROM dominance_history WHERE sampled_at < ?", (now - 90 * 86400,))
+
+    with DOMINANCE_CMC_CACHE_LOCK:
+        DOMINANCE_CMC_CACHE[timeframe] = {"at": now, "points": points}
+    return points
+
+
+def _dominance_candles_from_points(points, asset, interval):
     buckets = {}
-    for row in rows:
-        stamp = float(row["sampled_at"])
-        value = _as_float(row["value"])
+    for point in points:
+        value = _as_float(point.get(asset))
         if value is None or not (0 < value < 100):
             continue
+        stamp = float(point["sampled_at"])
         bucket = int(stamp // interval) * interval
         candle = buckets.get(bucket)
         if candle is None:
@@ -3638,6 +3756,28 @@ def _dominance_candles(asset, timeframe):
     return [buckets[key] for key in sorted(buckets)]
 
 
+def _dominance_candles(asset, timeframe):
+    column = DOMINANCE_ANALYSIS_ASSETS.get(str(asset or "").lower())
+    interval = DOMINANCE_ANALYSIS_TIMEFRAMES.get(str(timeframe or ""))
+    if not column or not interval:
+        raise HTTPException(400, "شاخص یا تایم‌فریم دامیننس نامعتبر است")
+    if COINMARKETCAP_API_KEY:
+        points = _fetch_cmc_dominance_history(timeframe)
+        return _dominance_candles_from_points(points, column, interval)
+    cutoff = time.time() - 90 * 86400
+    with db() as con:
+        rows = con.execute(
+            "SELECT sampled_at, " + column + " AS value FROM dominance_history "
+            "WHERE sampled_at >= ? AND " + column + " IS NOT NULL ORDER BY sampled_at",
+            (cutoff,)
+        ).fetchall()
+    points = [
+        {"sampled_at": float(row["sampled_at"]), column: _as_float(row["value"])}
+        for row in rows
+    ]
+    return _dominance_candles_from_points(points, column, interval)
+
+
 def _run_dominance_technical(asset, timeframe):
     candles = _dominance_candles(asset, timeframe)
     closed = completed_candles(candles, timeframe)
@@ -3646,12 +3786,20 @@ def _run_dominance_technical(asset, timeframe):
             409,
             "برای تحلیل معتبر حداقل ۶۰ کندل بسته‌شده لازم است. "
             + "داده فعلی: " + str(len(closed)) + " کندل از " + str(len(candles))
-            + ". تاریخچه دامیننس به‌تدریج از زمان فعال‌شدن جمع‌آوری می‌شود؛ "
+            + (". تاریخچه دامیننس به‌تدریج از زمان فعال‌شدن جمع‌آوری می‌شود؛ "
+               "برای backfill تاریخچه، COINMARKETCAP_API_KEY معتبر لازم است. "
+               if not COINMARKETCAP_API_KEY else
+               ". منبع تاریخی کمتر از ۶۰ نمونه هم‌زمان معتبر برگردانده است؛ "
+               "پلن API یا بازهٔ درخواستی را بررسی کن. ")
             + "هیچ کندل یا حجم ساختگی جایگزین نخواهد شد."
         )
     result = analyze(candles, "crypto", asset.upper() + ".D", timeframe)
     result["instrument_type"] = "market_dominance_index"
-    result["candle_source"] = "Observed JustScreener dominance snapshots aggregated into OHLC"
+    result["candle_source"] = (
+        "CoinMarketCap historical global metrics + Tether market-cap snapshots aggregated into dominance OHLC"
+        if COINMARKETCAP_API_KEY else
+        "Observed JustScreener dominance snapshots aggregated into OHLC"
+    )
     result["volume_note"] = "حجم معاملاتی برای دامیننس از این منبع ارائه نشده؛ حجم صفر نگه داشته شده و معیارهای حجمی سیگنال‌ساز نیستند."
     result["history_samples"] = len(candles)
     result["closed_candles"] = len(closed)
