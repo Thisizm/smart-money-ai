@@ -3597,6 +3597,187 @@ _paper_monitor_thread = threading.Thread(
 _paper_monitor_thread.start()
 
 
+
+# Dedicated dominance analysis. These candles are built only from observed
+# provider snapshots; no synthetic price/volume series or Binance proxy is used.
+DOMINANCE_ANALYSIS_TIMEFRAMES = {
+    "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400
+}
+DOMINANCE_ANALYSIS_ASSETS = {"usdt": "usdt", "btc": "btc", "eth": "eth"}
+
+
+def _dominance_candles(asset, timeframe):
+    column = DOMINANCE_ANALYSIS_ASSETS.get(str(asset or "").lower())
+    interval = DOMINANCE_ANALYSIS_TIMEFRAMES.get(str(timeframe or ""))
+    if not column or not interval:
+        raise HTTPException(400, "شاخص یا تایم‌فریم دامیننس نامعتبر است")
+    cutoff = time.time() - 90 * 86400
+    with db() as con:
+        rows = con.execute(
+            "SELECT sampled_at, " + column + " AS value FROM dominance_history "
+            "WHERE sampled_at >= ? AND " + column + " IS NOT NULL ORDER BY sampled_at",
+            (cutoff,)
+        ).fetchall()
+    buckets = {}
+    for row in rows:
+        stamp = float(row["sampled_at"])
+        value = _as_float(row["value"])
+        if value is None or not (0 < value < 100):
+            continue
+        bucket = int(stamp // interval) * interval
+        candle = buckets.get(bucket)
+        if candle is None:
+            buckets[bucket] = {
+                "time": bucket * 1000, "open": value, "high": value,
+                "low": value, "close": value, "volume": 0.0
+            }
+        else:
+            candle["high"] = max(candle["high"], value)
+            candle["low"] = min(candle["low"], value)
+            candle["close"] = value
+    return [buckets[key] for key in sorted(buckets)]
+
+
+def _run_dominance_technical(asset, timeframe):
+    candles = _dominance_candles(asset, timeframe)
+    closed = completed_candles(candles, timeframe)
+    if len(closed) < 60:
+        raise HTTPException(
+            409,
+            "برای تحلیل معتبر حداقل ۶۰ کندل بسته‌شده لازم است. "
+            + "داده فعلی: " + str(len(closed)) + " کندل از " + str(len(candles))
+            + ". تاریخچه دامیننس به‌تدریج از زمان فعال‌شدن جمع‌آوری می‌شود؛ "
+            + "هیچ کندل یا حجم ساختگی جایگزین نخواهد شد."
+        )
+    result = analyze(candles, "crypto", asset.upper() + ".D", timeframe)
+    result["instrument_type"] = "market_dominance_index"
+    result["candle_source"] = "Observed JustScreener dominance snapshots aggregated into OHLC"
+    result["volume_note"] = "حجم معاملاتی برای دامیننس از این منبع ارائه نشده؛ حجم صفر نگه داشته شده و معیارهای حجمی سیگنال‌ساز نیستند."
+    result["history_samples"] = len(candles)
+    result["closed_candles"] = len(closed)
+    result["history_window_days"] = 90
+    return result
+
+
+@app.get("/api/dominance/analysis")
+def dominance_technical_analysis(asset: str = "usdt", timeframe: str = "15m"):
+    # Refresh the selected provider and persist a genuine observation when due.
+    current = dominance()
+    result = _run_dominance_technical(asset, timeframe)
+    return {
+        "asset": asset.upper() + ".D", "timeframe": timeframe,
+        "analysis": result, "current_dominance": current.get(asset.lower()),
+        "source": current.get("source"), "updated_at": utc_now(),
+        "note": "این تحلیل جهت و ساختار شاخص دامیننس را بررسی می‌کند؛ سیگنال خرید/فروش یک دارایی قابل معامله نیست."
+    }
+
+
+@app.get("/api/dominance/multi-timeframe")
+def dominance_multi_timeframe(asset: str = "usdt"):
+    if str(asset or "").lower() not in DOMINANCE_ANALYSIS_ASSETS:
+        raise HTTPException(400, "شاخص دامیننس نامعتبر است")
+    current = dominance()
+    timeframes = ("5m", "15m", "1h", "4h", "1d")
+    weights = {"5m": 1, "15m": 1, "1h": 2, "4h": 3, "1d": 4}
+    results = []
+    weighted = 0.0
+    total_weight = 0
+    for timeframe in timeframes:
+        try:
+            analysis = _run_dominance_technical(asset, timeframe)
+            signal = analysis.get("signal", "WAIT")
+            bias = analysis.get("bias", "neutral")
+            score = int(analysis.get("setup_score") or 0)
+            results.append({
+                "timeframe": timeframe, "available": True, "signal": signal,
+                "bias": bias, "setup_score": score,
+                "market_structure": analysis.get("market_structure"),
+                "rsi": analysis.get("rsi"), "bos": analysis.get("bos"),
+                "choch": analysis.get("choch"),
+                "liquidity_sweep": analysis.get("liquidity_sweep"),
+                "candles": analysis.get("closed_candles")
+            })
+            direction = 1 if signal == "BUY" else -1 if signal == "SELL" else 0
+            weighted += direction * weights[timeframe] * max(1, score)
+            total_weight += weights[timeframe] * 100
+        except HTTPException as exc:
+            results.append({
+                "timeframe": timeframe, "available": False,
+                "signal": "WAIT", "reason": str(exc.detail)
+            })
+    score = round(weighted / total_weight * 100, 1) if total_weight else 0
+    available = [item for item in results if item.get("available")]
+    if not available:
+        overall = "insufficient_history"
+    elif score >= 12:
+        overall = "bullish_dominance"
+    elif score <= -12:
+        overall = "bearish_dominance"
+    else:
+        overall = "mixed_or_neutral"
+    return {
+        "asset": asset.upper() + ".D", "overall": overall,
+        "weighted_score": score, "available_timeframes": len(available),
+        "timeframes": results, "current_dominance": current.get(asset.lower()),
+        "source": current.get("source"),
+        "note": "BUY یعنی افزایش دامیننس شاخص و SELL یعنی کاهش آن؛ این‌ها سیگنال معامله روی خود شاخص نیستند. تایم‌فریم فاقد ۶۰ کندل بسته‌شده عمداً حذف نمی‌شود و با علت عدم دسترسی نمایش داده می‌شود."
+    }
+
+
+@app.post("/api/dominance/ai-decision")
+async def dominance_ai_decision(request: Request):
+    if not (GEMINI_API_KEY or AI_API_KEY):
+        raise HTTPException(503, "کلید Gemini یا OpenAI برای تحلیل هوش مصنوعی در تنظیمات Render موجود نیست.")
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(400, "بدنه درخواست JSON معتبر نیست")
+    asset = str(payload.get("asset", "usdt")).lower()
+    timeframe = str(payload.get("timeframe", "15m"))
+    if asset not in DOMINANCE_ANALYSIS_ASSETS or timeframe not in DOMINANCE_ANALYSIS_TIMEFRAMES:
+        raise HTTPException(400, "شاخص یا تایم‌فریم دامیننس نامعتبر است")
+    current = dominance()
+    technical = _run_dominance_technical(asset, timeframe)
+    mtf = dominance_multi_timeframe(asset)
+    evidence = {
+        "market": "crypto_market_dominance_index",
+        "symbol": asset.upper() + ".D (شاخص درصد سهم ارزش بازار؛ دارایی قابل معامله نیست)",
+        "requested_timeframe": timeframe,
+        "selected_timeframe_analysis": technical,
+        "all_timeframes": mtf,
+        "crypto_dominance": current,
+        "instructions": {
+            "task": "تحلیل مستقل روند و ساختار شاخص دامیننس، نه ارائه معامله روی شاخص",
+            "decision_semantics": "BUY یعنی احتمال افزایش دامیننس؛ SELL یعنی احتمال کاهش دامیننس؛ WAIT یعنی شواهد ناکافی یا متناقض",
+            "do_not_invent": "فقط از کندل‌ها و نمونه‌های موجود استفاده کن؛ داده حجمی، مشتقات یا جریان سفارش برای شاخص موجود نیست",
+            "risk": "افزایش USDT.D می‌تواند از رشد ارزش بازار تتر یا افت مخرج کل بازار ناشی شود؛ به‌تنهایی ورود پول را ثابت نمی‌کند",
+            "no_trade_plan": "برای این شاخص ورود، حد ضرر، اهداف معاملاتی یا اندازه پوزیشن صادر نکن؛ جهت، ساختار، سطوح درصدی و سناریوهای شرطی را توضیح بده"
+        }
+    }
+    try:
+        result = call_openrouter(evidence)
+    except Exception as exc:
+        raise HTTPException(502, "تحلیل مستقل هوش مصنوعی انجام نشد: " + str(exc)[:240])
+    return {
+        "asset": asset.upper() + ".D", "timeframe": timeframe,
+        "analysis": result,
+        "technical_comparison": {
+            "signal": technical.get("signal"), "bias": technical.get("bias"),
+            "setup_score": technical.get("setup_score"),
+            "multi_timeframe_overall": mtf.get("overall"),
+            "multi_timeframe_alignment": mtf.get("weighted_score")
+        },
+        "data_quality": {
+            "source": current.get("source"),
+            "closed_candles": technical.get("closed_candles"),
+            "volume_available": False,
+            "note": "تاریخچه از snapshotهای واقعی همین ارائه‌دهنده ساخته شده است؛ داده حجمی وجود ندارد."
+        },
+        "updated_at": utc_now(),
+        "paper_trade_created": False, "live_trading": False
+    }
+
+
 # Dedicated high-selectivity opportunity scanner (analysis only; no trade creation).
 from .opportunities import router as opportunities_router
 app.include_router(opportunities_router)
