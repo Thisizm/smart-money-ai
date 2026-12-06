@@ -3726,8 +3726,8 @@ def dominance_multi_timeframe(asset: str = "usdt"):
 
 @app.post("/api/dominance/ai-decision")
 async def dominance_ai_decision(request: Request):
-    if not (GEMINI_API_KEY or AI_API_KEY):
-        raise HTTPException(503, "کلید Gemini یا OpenAI برای تحلیل هوش مصنوعی در تنظیمات Render موجود نیست.")
+    if not os.getenv("OPENROUTER_API_KEY", "").strip():
+        raise HTTPException(503, "کلید OPENROUTER_API_KEY برای تحلیل مستقل هوش مصنوعی در تنظیمات Render موجود نیست.")
     try:
         payload = await request.json()
     except Exception:
