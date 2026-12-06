@@ -3779,7 +3779,12 @@ def _dominance_candles(asset, timeframe):
 
 
 def _run_dominance_technical(asset, timeframe):
-    candles = _dominance_candles(asset, timeframe)
+    try:
+        candles = _dominance_candles(asset, timeframe)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, "دریافت تاریخچه واقعی دامیننس ناموفق بود: " + str(exc)[:260])
     closed = completed_candles(candles, timeframe)
     if len(closed) < 60:
         raise HTTPException(
@@ -3919,7 +3924,11 @@ async def dominance_ai_decision(request: Request):
             "source": current.get("source"),
             "closed_candles": technical.get("closed_candles"),
             "volume_available": False,
-            "note": "تاریخچه از snapshotهای واقعی همین ارائه‌دهنده ساخته شده است؛ داده حجمی وجود ندارد."
+            "note": (
+                "تاریخچه از داده‌های تاریخی CoinMarketCap ساخته شده است؛ USDT.D از market cap تتر تقسیم بر کل market cap محاسبه شده و داده حجمی شاخص موجود نیست."
+                if COINMARKETCAP_API_KEY else
+                "تاریخچه از snapshotهای واقعی JustScreener ساخته شده است؛ برای backfill تاریخی، کلید CoinMarketCap Pro لازم است."
+            )
         },
         "updated_at": utc_now(),
         "paper_trade_created": False, "live_trading": False
